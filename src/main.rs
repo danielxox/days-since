@@ -4,7 +4,7 @@ use chrono::{
 use directories::ProjectDirs;
 use image::GenericImageView;
 use ksni::menu::{MenuItem, StandardItem};
-use ksni::{Category, Handle, Status, Tray, TrayMethods};
+use ksni::{Category, Handle, Status, ToolTip, Tray, TrayMethods};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fs;
@@ -43,6 +43,7 @@ enum AppCommand {
     EditStart,
     Quit,
     ResetToNow,
+    ShowTimer,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -94,6 +95,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             .await
                             .map_err(std::io::Error::other)?;
                     }
+                    AppCommand::ShowTimer => {
+                        let _ = show_timer_notification(start_at).await;
+                    }
                     AppCommand::Quit => break,
                 }
             }
@@ -127,8 +131,6 @@ impl SoberTray {
 }
 
 impl Tray for SoberTray {
-    const MENU_ON_ACTIVATE: bool = true;
-
     fn id(&self) -> String {
         APP_ID.into()
     }
@@ -142,11 +144,24 @@ impl Tray for SoberTray {
     }
 
     fn title(&self) -> String {
-        format!("{}: {}", APP_TITLE, self.elapsed_label())
+        APP_TITLE.into()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         vec![tray_icon().clone()]
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
+            icon_name: String::new(),
+            icon_pixmap: vec![tray_icon().clone()],
+            title: format!("Sober for {}", self.elapsed_label()),
+            description: self.start_label(),
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.command_tx.send(AppCommand::ShowTimer);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -155,19 +170,6 @@ impl Tray for SoberTray {
         let quit_tx = self.command_tx.clone();
 
         vec![
-            StandardItem {
-                label: format!("Sober for {}", self.elapsed_label()),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: self.start_label(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
             StandardItem {
                 label: "Edit start date/time...".into(),
                 icon_name: "document-edit".into(),
@@ -364,6 +366,42 @@ async fn sync_start_at(
     Ok(())
 }
 
+async fn show_timer_notification(start_at: DateTime<FixedOffset>) -> Result<(), String> {
+    let title = format!(
+        "Sober for {}",
+        format_elapsed(elapsed_seconds_for(start_at, Local::now()))
+    );
+    let body = format!(
+        "Started {}",
+        start_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S %Z")
+    );
+
+    tokio::task::spawn_blocking(move || {
+        Command::new("notify-send")
+            .arg("-a")
+            .arg(APP_TITLE)
+            .arg("-i")
+            .arg("sober-tray")
+            .arg("-t")
+            .arg("4500")
+            .arg(title)
+            .arg(body)
+            .status()
+            .map_err(|error| error.to_string())
+            .and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("notify-send exited with status {status}"))
+                }
+            })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn config_path() -> Result<PathBuf, Box<dyn Error>> {
     let project_dirs = ProjectDirs::from("", "", APP_ID)
         .ok_or_else(|| "Could not resolve an XDG config directory.".to_string())?;
@@ -409,6 +447,12 @@ fn format_elapsed(total_seconds: i64) -> String {
         minutes,
         seconds
     )
+}
+
+fn elapsed_seconds_for(start_at: DateTime<FixedOffset>, now: DateTime<Local>) -> i64 {
+    now.signed_duration_since(start_at.with_timezone(&Local))
+        .num_seconds()
+        .max(0)
 }
 
 #[cfg(test)]
