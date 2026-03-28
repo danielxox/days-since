@@ -2,61 +2,92 @@ use chrono::{
     DateTime, FixedOffset, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
 };
 use directories::ProjectDirs;
+use gtk::gdk;
+use gtk::prelude::*;
+use gtk::{Box as GtkBox, Button, Label, Orientation, Window, WindowPosition, WindowType, glib};
 use image::GenericImageView;
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Handle, Status, ToolTip, Tray, TrayMethods};
 use serde::{Deserialize, Serialize};
+use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::LazyLock;
 use tokio::sync::mpsc;
 use tokio::time::{self, Duration, MissedTickBehavior};
 
-const APP_ID: &str = env!("CARGO_PKG_NAME");
-const APP_TITLE: &str = "Sober Tray";
+const APP_ID: &str = "days-since";
+const APP_TITLE: &str = "Days Since";
+const LEGACY_APP_ID: &str = "sober-tray";
 const CONFIG_FILE_NAME: &str = "config.json";
+const DEFAULT_SUBJECT: &str = "alcohol";
 const INPUT_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
-const INPUT_HELP_TEXT: &str = "Enter your sober start in local time.
+const START_AT_HELP_TEXT: &str = "Enter when you stopped in local time.
 
 Accepted formats:
 - YYYY-MM-DD
 - YYYY-MM-DD HH:MM
 - YYYY-MM-DD HH:MM:SS
 - RFC3339 with offset";
+const SUBJECT_HELP_TEXT: &str = "What did you stop?
+
+Examples:
+- alcohol
+- porn
+- doom scrolling
+- fast food
+- soda";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AppConfig {
+    #[serde(default = "default_subject")]
+    subject: String,
     start_at: DateTime<FixedOffset>,
 }
 
 #[derive(Clone)]
-struct SoberTray {
+struct DaysSinceTray {
     command_tx: mpsc::UnboundedSender<AppCommand>,
     now: DateTime<Local>,
+    subject: String,
     start_at: DateTime<FixedOffset>,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum AppCommand {
     EditStart,
+    EditSubject,
     Quit,
     ResetToNow,
-    ShowTimer,
+    ShowPopup { x: i32, y: i32 },
+}
+
+#[derive(Debug)]
+struct PopupArgs {
+    subject: String,
+    start_at: DateTime<FixedOffset>,
+    _x: i32,
+    _y: i32,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn Error>> {
+    if let Some(args) = popup_args_from_env()? {
+        return run_popup(args);
+    }
+
     let config_path = config_path()?;
-    let config = load_or_create_config(&config_path)?;
-    let mut start_at = config.start_at;
+    let mut config = load_or_create_config(&config_path)?;
+    let mut popup_process = None;
 
     let (command_tx, mut command_rx) = mpsc::unbounded_channel();
-    let tray = SoberTray {
-        command_tx: command_tx.clone(),
+    let tray = DaysSinceTray {
+        command_tx,
         now: Local::now(),
-        start_at,
+        subject: config.subject.clone(),
+        start_at: config.start_at,
     };
 
     let handle = tray.assume_sni_available(true).spawn().await?;
@@ -66,6 +97,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     loop {
         tokio::select! {
             _ = ticker.tick() => {
+                reap_popup_process(&mut popup_process);
                 if refresh_now(&handle).await.is_err() {
                     break;
                 }
@@ -77,37 +109,55 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                 match command {
                     AppCommand::EditStart => {
+                        close_popup_process(&mut popup_process);
                         if let Some(updated) =
-                            edit_start_at(start_at).await.map_err(std::io::Error::other)?
+                            edit_start_at(config.start_at).await.map_err(std::io::Error::other)?
                         {
-                            save_config(&config_path, &AppConfig { start_at: updated })?;
-                            start_at = updated;
-                            sync_start_at(&handle, start_at)
+                            config.start_at = updated;
+                            save_config(&config_path, &config)?;
+                            sync_config(&handle, &config)
+                                .await
+                                .map_err(std::io::Error::other)?;
+                        }
+                    }
+                    AppCommand::EditSubject => {
+                        close_popup_process(&mut popup_process);
+                        if let Some(updated) =
+                            edit_subject(&config.subject).await.map_err(std::io::Error::other)?
+                        {
+                            config.subject = updated;
+                            save_config(&config_path, &config)?;
+                            sync_config(&handle, &config)
                                 .await
                                 .map_err(std::io::Error::other)?;
                         }
                     }
                     AppCommand::ResetToNow => {
                         let updated = Local::now().fixed_offset();
-                        save_config(&config_path, &AppConfig { start_at: updated })?;
-                        start_at = updated;
-                        sync_start_at(&handle, start_at)
+                        close_popup_process(&mut popup_process);
+                        config.start_at = updated;
+                        save_config(&config_path, &config)?;
+                        sync_config(&handle, &config)
                             .await
                             .map_err(std::io::Error::other)?;
                     }
-                    AppCommand::ShowTimer => {
-                        let _ = show_timer_notification(start_at).await;
+                    AppCommand::ShowPopup { x, y } => {
+                        spawn_popup_process(&mut popup_process, &config, x, y)?;
                     }
-                    AppCommand::Quit => break,
+                    AppCommand::Quit => {
+                        close_popup_process(&mut popup_process);
+                        break;
+                    }
                 }
             }
         }
     }
 
+    close_popup_process(&mut popup_process);
     Ok(())
 }
 
-impl SoberTray {
+impl DaysSinceTray {
     fn elapsed_seconds(&self) -> i64 {
         let seconds = self
             .now
@@ -120,7 +170,11 @@ impl SoberTray {
         format_elapsed(self.elapsed_seconds())
     }
 
-    fn start_label(&self) -> String {
+    fn heading(&self) -> String {
+        format!("Days since {}", self.subject)
+    }
+
+    fn started_label(&self) -> String {
         format!(
             "Started {}",
             self.start_at
@@ -130,7 +184,7 @@ impl SoberTray {
     }
 }
 
-impl Tray for SoberTray {
+impl Tray for DaysSinceTray {
     fn id(&self) -> String {
         APP_ID.into()
     }
@@ -144,7 +198,7 @@ impl Tray for SoberTray {
     }
 
     fn title(&self) -> String {
-        APP_TITLE.into()
+        self.heading()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -155,21 +209,31 @@ impl Tray for SoberTray {
         ToolTip {
             icon_name: String::new(),
             icon_pixmap: vec![tray_icon().clone()],
-            title: format!("Sober for {}", self.elapsed_label()),
-            description: self.start_label(),
+            title: self.heading(),
+            description: format!("{}\n{}", self.elapsed_label(), self.started_label()),
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.command_tx.send(AppCommand::ShowTimer);
+    fn activate(&mut self, x: i32, y: i32) {
+        let _ = self.command_tx.send(AppCommand::ShowPopup { x, y });
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let subject_tx = self.command_tx.clone();
         let edit_tx = self.command_tx.clone();
         let reset_tx = self.command_tx.clone();
         let quit_tx = self.command_tx.clone();
 
         vec![
+            StandardItem {
+                label: "Edit tracked thing...".into(),
+                icon_name: "document-edit".into(),
+                activate: Box::new(move |_| {
+                    let _ = subject_tx.send(AppCommand::EditSubject);
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "Edit start date/time...".into(),
                 icon_name: "document-edit".into(),
@@ -205,7 +269,7 @@ impl Tray for SoberTray {
 fn tray_icon() -> &'static ksni::Icon {
     static ICON: LazyLock<ksni::Icon> = LazyLock::new(|| {
         let image = image::load_from_memory_with_format(
-            include_bytes!("../assets/sober-tray.png"),
+            include_bytes!("../assets/days-since.png"),
             image::ImageFormat::Png,
         )
         .expect("valid tray icon PNG");
@@ -253,13 +317,37 @@ async fn edit_start_at(
     }
 }
 
+async fn edit_subject(current_subject: &str) -> Result<Option<String>, String> {
+    let mut current_input = current_subject.to_string();
+    let mut previous_error: Option<String> = None;
+
+    loop {
+        let prompt_value = current_input.clone();
+        let prompt_error = previous_error.clone();
+        let response =
+            tokio::task::spawn_blocking(move || prompt_for_subject(prompt_value, prompt_error))
+                .await
+                .map_err(|error| error.to_string())??;
+
+        let Some(input) = response else {
+            return Ok(None);
+        };
+
+        current_input = input.clone();
+        match normalize_subject(&input) {
+            Ok(subject) => return Ok(Some(subject)),
+            Err(message) => previous_error = Some(message),
+        }
+    }
+}
+
 fn prompt_for_start_at(
     default_value: String,
     previous_error: Option<String>,
 ) -> Result<Option<String>, String> {
     let text = match previous_error {
-        Some(message) => format!("{message}\n\n{INPUT_HELP_TEXT}"),
-        None => INPUT_HELP_TEXT.to_string(),
+        Some(message) => format!("{message}\n\n{START_AT_HELP_TEXT}"),
+        None => START_AT_HELP_TEXT.to_string(),
     };
 
     let output = Command::new("zenity")
@@ -290,6 +378,54 @@ fn prompt_for_start_at(
         }
         None => Err("zenity terminated unexpectedly".into()),
     }
+}
+
+fn prompt_for_subject(
+    default_value: String,
+    previous_error: Option<String>,
+) -> Result<Option<String>, String> {
+    let text = match previous_error {
+        Some(message) => format!("{message}\n\n{SUBJECT_HELP_TEXT}"),
+        None => SUBJECT_HELP_TEXT.to_string(),
+    };
+
+    let output = Command::new("zenity")
+        .arg("--entry")
+        .arg("--title")
+        .arg(APP_TITLE)
+        .arg("--ok-label=Save")
+        .arg("--cancel-label=Cancel")
+        .arg("--width=520")
+        .arg("--text")
+        .arg(text)
+        .arg("--entry-text")
+        .arg(default_value)
+        .output()
+        .map_err(|error| error.to_string())?;
+
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_string())),
+        Some(1) => Ok(None),
+        Some(code) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let message = if stderr.is_empty() {
+                format!("zenity exited with status {code}")
+            } else {
+                format!("zenity failed: {stderr}")
+            };
+            Err(message)
+        }
+        None => Err("zenity terminated unexpectedly".into()),
+    }
+}
+
+fn normalize_subject(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("The tracked thing cannot be empty.".into());
+    }
+
+    Ok(trimmed.to_string())
 }
 
 fn parse_start_at(input: &str) -> Result<DateTime<FixedOffset>, String> {
@@ -334,13 +470,13 @@ fn local_datetime_to_fixed(date_time: NaiveDateTime) -> Result<DateTime<FixedOff
 
 fn validate_start_at(start_at: DateTime<FixedOffset>) -> Result<DateTime<FixedOffset>, String> {
     if start_at.with_timezone(&Local) > Local::now() {
-        return Err("The sober start time cannot be in the future.".into());
+        return Err("The start time cannot be in the future.".into());
     }
 
     Ok(start_at)
 }
 
-async fn refresh_now(handle: &Handle<SoberTray>) -> Result<(), String> {
+async fn refresh_now(handle: &Handle<DaysSinceTray>) -> Result<(), String> {
     let now = Local::now();
     handle
         .update(move |tray| {
@@ -351,13 +487,13 @@ async fn refresh_now(handle: &Handle<SoberTray>) -> Result<(), String> {
     Ok(())
 }
 
-async fn sync_start_at(
-    handle: &Handle<SoberTray>,
-    start_at: DateTime<FixedOffset>,
-) -> Result<(), String> {
+async fn sync_config(handle: &Handle<DaysSinceTray>, config: &AppConfig) -> Result<(), String> {
     let now = Local::now();
+    let subject = config.subject.clone();
+    let start_at = config.start_at;
     handle
         .update(move |tray| {
+            tray.subject = subject;
             tray.start_at = start_at;
             tray.now = now;
         })
@@ -366,58 +502,44 @@ async fn sync_start_at(
     Ok(())
 }
 
-async fn show_timer_notification(start_at: DateTime<FixedOffset>) -> Result<(), String> {
-    let title = format!(
-        "Sober for {}",
-        format_elapsed(elapsed_seconds_for(start_at, Local::now()))
-    );
-    let body = format!(
-        "Started {}",
-        start_at
-            .with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M:%S %Z")
-    );
-
-    tokio::task::spawn_blocking(move || {
-        Command::new("notify-send")
-            .arg("-a")
-            .arg(APP_TITLE)
-            .arg("-i")
-            .arg("sober-tray")
-            .arg("-t")
-            .arg("4500")
-            .arg(title)
-            .arg(body)
-            .status()
-            .map_err(|error| error.to_string())
-            .and_then(|status| {
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(format!("notify-send exited with status {status}"))
-                }
-            })
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
 fn config_path() -> Result<PathBuf, Box<dyn Error>> {
     let project_dirs = ProjectDirs::from("", "", APP_ID)
         .ok_or_else(|| "Could not resolve an XDG config directory.".to_string())?;
     Ok(project_dirs.config_dir().join(CONFIG_FILE_NAME))
 }
 
+fn legacy_config_path() -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let Some(project_dirs) = ProjectDirs::from("", "", LEGACY_APP_ID) else {
+        return Ok(None);
+    };
+    Ok(Some(project_dirs.config_dir().join(CONFIG_FILE_NAME)))
+}
+
 fn load_or_create_config(path: &Path) -> Result<AppConfig, Box<dyn Error>> {
     if path.exists() {
-        let contents = fs::read_to_string(path)?;
-        return Ok(serde_json::from_str(&contents)?);
+        return load_config(path);
+    }
+
+    if let Some(legacy_path) = legacy_config_path()? {
+        if legacy_path.exists() {
+            let config = load_config(&legacy_path)?;
+            save_config(path, &config)?;
+            return Ok(config);
+        }
     }
 
     let config = AppConfig {
+        subject: default_subject(),
         start_at: Local::now().fixed_offset(),
     };
     save_config(path, &config)?;
+    Ok(config)
+}
+
+fn load_config(path: &Path) -> Result<AppConfig, Box<dyn Error>> {
+    let contents = fs::read_to_string(path)?;
+    let mut config: AppConfig = serde_json::from_str(&contents)?;
+    config.subject = normalize_subject(&config.subject).unwrap_or_else(|_| default_subject());
     Ok(config)
 }
 
@@ -455,6 +577,196 @@ fn elapsed_seconds_for(start_at: DateTime<FixedOffset>, now: DateTime<Local>) ->
         .max(0)
 }
 
+fn default_subject() -> String {
+    DEFAULT_SUBJECT.into()
+}
+
+fn popup_heading(subject: &str) -> String {
+    format!("Days since {subject}")
+}
+
+fn format_started_label(start_at: DateTime<FixedOffset>) -> String {
+    format!(
+        "Started {}",
+        start_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S %Z")
+    )
+}
+
+fn popup_args_from_env() -> Result<Option<PopupArgs>, Box<dyn Error>> {
+    let mut args = env::args().skip(1);
+    let Some(first_arg) = args.next() else {
+        return Ok(None);
+    };
+    if first_arg != "--popup" {
+        return Ok(None);
+    }
+
+    let mut subject = None;
+    let mut start_at = None;
+    let mut x = None;
+    let mut y = None;
+
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--subject" => subject = args.next(),
+            "--start-at" => {
+                let value = args.next().ok_or("Missing value for --start-at")?;
+                start_at = Some(DateTime::parse_from_rfc3339(&value)?);
+            }
+            "--x" => {
+                let value = args.next().ok_or("Missing value for --x")?;
+                x = Some(value.parse()?);
+            }
+            "--y" => {
+                let value = args.next().ok_or("Missing value for --y")?;
+                y = Some(value.parse()?);
+            }
+            other => return Err(format!("Unknown argument: {other}").into()),
+        }
+    }
+
+    let subject = normalize_subject(&subject.ok_or("Missing value for --subject")?)
+        .map_err(std::io::Error::other)?;
+
+    Ok(Some(PopupArgs {
+        subject,
+        start_at: start_at.ok_or("Missing value for --start-at")?,
+        _x: x.ok_or("Missing value for --x")?,
+        _y: y.ok_or("Missing value for --y")?,
+    }))
+}
+
+fn spawn_popup_process(
+    popup_process: &mut Option<Child>,
+    config: &AppConfig,
+    x: i32,
+    y: i32,
+) -> Result<(), Box<dyn Error>> {
+    close_popup_process(popup_process);
+    *popup_process = Some(
+        Command::new(env::current_exe()?)
+            .arg("--popup")
+            .arg("--subject")
+            .arg(&config.subject)
+            .arg("--start-at")
+            .arg(config.start_at.to_rfc3339())
+            .arg("--x")
+            .arg(x.to_string())
+            .arg("--y")
+            .arg(y.to_string())
+            .spawn()?,
+    );
+    Ok(())
+}
+
+fn close_popup_process(popup_process: &mut Option<Child>) {
+    let Some(child) = popup_process.as_mut() else {
+        return;
+    };
+
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Err(_) => {}
+    }
+
+    *popup_process = None;
+}
+
+fn reap_popup_process(popup_process: &mut Option<Child>) {
+    let should_clear = match popup_process.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+        None => false,
+    };
+
+    if should_clear {
+        *popup_process = None;
+    }
+}
+
+fn run_popup(args: PopupArgs) -> Result<(), Box<dyn Error>> {
+    gtk::init()?;
+
+    let window = Window::new(WindowType::Toplevel);
+    window.set_title(APP_TITLE);
+    window.set_position(WindowPosition::CenterAlways);
+    window.set_decorated(true);
+    window.set_resizable(false);
+    window.set_keep_above(true);
+    window.set_skip_taskbar_hint(true);
+    window.set_skip_pager_hint(true);
+    window.set_border_width(14);
+
+    let container = GtkBox::new(Orientation::Vertical, 8);
+
+    let title_label = Label::new(Some(&popup_heading(&args.subject)));
+    title_label.set_xalign(0.0);
+    title_label.set_line_wrap(true);
+
+    let elapsed_label = Label::new(None);
+    elapsed_label.set_xalign(0.0);
+    elapsed_label.set_line_wrap(true);
+
+    let started_label = Label::new(Some(&format_started_label(args.start_at)));
+    started_label.set_xalign(0.0);
+    started_label.set_line_wrap(true);
+
+    let close_button = Button::with_label("Close");
+
+    container.add(&title_label);
+    container.add(&elapsed_label);
+    container.add(&started_label);
+    container.add(&close_button);
+    window.add(&container);
+
+    update_popup_labels(&elapsed_label, &started_label, args.start_at);
+
+    let elapsed_label_for_timer = elapsed_label.clone();
+    let started_label_for_timer = started_label.clone();
+    let start_at = args.start_at;
+    glib::timeout_add_seconds_local(1, move || {
+        update_popup_labels(&elapsed_label_for_timer, &started_label_for_timer, start_at);
+        glib::ControlFlow::Continue
+    });
+
+    let window_for_button = window.clone();
+    close_button.connect_clicked(move |_| {
+        window_for_button.close();
+    });
+    window.connect_hide(|_| {
+        gtk::main_quit();
+    });
+    window.connect_delete_event(|_, _| glib::Propagation::Proceed);
+    window.connect_key_press_event(|window, event| {
+        if event.keyval() == gdk::keys::constants::Escape {
+            window.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+
+    window.show_all();
+    window.present();
+
+    gtk::main();
+    Ok(())
+}
+
+fn update_popup_labels(
+    elapsed_label: &Label,
+    started_label: &Label,
+    start_at: DateTime<FixedOffset>,
+) {
+    elapsed_label.set_text(&format_elapsed(elapsed_seconds_for(start_at, Local::now())));
+    started_label.set_text(&format_started_label(start_at));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +784,11 @@ mod tests {
         let future = Local::now() + chrono::TimeDelta::hours(1);
         let future = future.fixed_offset();
         assert!(validate_start_at(future).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_subjects() {
+        assert!(normalize_subject("   ").is_err());
     }
 
     #[test]
