@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Sober Tray
+Comment=Show how long you have been sober in the system tray
+Exec=sober-tray
+Icon=sober-tray
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
