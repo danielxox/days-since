@@ -11,11 +11,13 @@ rm -f \
   "$HOME/.local/bin/sober-tray" \
   "$HOME/.local/share/applications/sober-tray.desktop" \
   "$HOME/.config/autostart/sober-tray.desktop" \
-  "$HOME/.local/share/icons/hicolor/64x64/apps/sober-tray.png"
+  "$HOME/.local/share/icons/hicolor/64x64/apps/sober-tray.png" \
+  "$HOME/.local/share/icons/hicolor/scalable/apps/sober-tray.svg"
 
 install -Dm755 "$repo_root/target/release/days-since" "$HOME/.local/bin/days-since"
 install -Dm644 "$repo_root/assets/days-since.desktop" "$HOME/.local/share/applications/days-since.desktop"
 install -Dm644 "$repo_root/assets/days-since.png" "$HOME/.local/share/icons/hicolor/64x64/apps/days-since.png"
+install -Dm644 "$repo_root/assets/days-since.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/days-since.svg"
 
 desktop_file="$HOME/.local/share/applications/days-since.desktop"
 binary_path="$HOME/.local/bin/days-since"
