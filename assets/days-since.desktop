@@ -6,6 +6,7 @@ Comment=Show how long it has been since you stopped something
 Exec=days-since
 TryExec=days-since
 Icon=days-since
+StartupWMClass=days-since
 Terminal=false
 Categories=Utility;
 StartupNotify=false

@@ -2,7 +2,9 @@ use chrono::{
     DateTime, FixedOffset, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
 };
 use directories::ProjectDirs;
+use glib::translate::ToGlibPtr;
 use gtk::gdk;
+use gtk::gdk_pixbuf::PixbufLoader;
 use gtk::prelude::*;
 use gtk::{Box as GtkBox, Button, Label, Orientation, Window, WindowPosition, WindowType, glib};
 use image::GenericImageView;
@@ -24,6 +26,7 @@ const LEGACY_APP_ID: &str = "sober-tray";
 const CONFIG_FILE_NAME: &str = "config.json";
 const DEFAULT_SUBJECT: &str = "alcohol";
 const INPUT_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+const POPUP_ROLE: &str = "popup";
 const START_AT_HELP_TEXT: &str = "Enter when you stopped in local time.
 
 Accepted formats:
@@ -74,6 +77,8 @@ struct PopupArgs {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn Error>> {
+    set_process_identity();
+
     if let Some(args) = popup_args_from_env()? {
         return run_popup(args);
     }
@@ -201,13 +206,17 @@ impl Tray for DaysSinceTray {
         self.heading()
     }
 
+    fn icon_name(&self) -> String {
+        APP_ID.into()
+    }
+
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         vec![tray_icon().clone()]
     }
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            icon_name: String::new(),
+            icon_name: APP_ID.into(),
             icon_pixmap: vec![tray_icon().clone()],
             title: self.heading(),
             description: format!("{}\n{}", self.elapsed_label(), self.started_label()),
@@ -288,6 +297,44 @@ fn tray_icon() -> &'static ksni::Icon {
     &ICON
 }
 
+fn app_icon_png_bytes() -> &'static [u8] {
+    include_bytes!("../assets/days-since.png")
+}
+
+fn set_process_identity() {
+    gtk::glib::set_prgname(Some(APP_ID));
+    glib::set_application_name(APP_TITLE);
+}
+
+fn apply_gtk_app_identity(window: Option<&Window>) -> Result<(), Box<dyn Error>> {
+    set_process_identity();
+    Window::set_default_icon_name(APP_ID);
+
+    let loader = PixbufLoader::new();
+    loader.write(app_icon_png_bytes())?;
+    loader.close()?;
+
+    let icon = loader
+        .pixbuf()
+        .ok_or_else(|| "Could not load the app icon.".to_string())?;
+    Window::set_default_icon(&icon);
+
+    if let Some(window) = window {
+        window.set_icon(Some(&icon));
+        window.set_icon_name(Some(APP_ID));
+        window.set_role(POPUP_ROLE);
+        unsafe {
+            gtk::ffi::gtk_window_set_wmclass(
+                window.to_glib_none().0,
+                APP_ID.to_glib_none().0,
+                APP_ID.to_glib_none().0,
+            );
+        }
+    }
+
+    Ok(())
+}
+
 async fn edit_start_at(
     current_start_at: DateTime<FixedOffset>,
 ) -> Result<Option<DateTime<FixedOffset>>, String> {
@@ -354,6 +401,8 @@ fn prompt_for_start_at(
         .arg("--entry")
         .arg("--title")
         .arg(APP_TITLE)
+        .arg("--icon")
+        .arg(APP_ID)
         .arg("--ok-label=Save")
         .arg("--cancel-label=Cancel")
         .arg("--width=520")
@@ -393,6 +442,8 @@ fn prompt_for_subject(
         .arg("--entry")
         .arg("--title")
         .arg(APP_TITLE)
+        .arg("--icon")
+        .arg(APP_ID)
         .arg("--ok-label=Save")
         .arg("--cancel-label=Cancel")
         .arg("--width=520")
@@ -693,6 +744,7 @@ fn run_popup(args: PopupArgs) -> Result<(), Box<dyn Error>> {
     gtk::init()?;
 
     let window = Window::new(WindowType::Toplevel);
+    apply_gtk_app_identity(Some(&window))?;
     window.set_title(APP_TITLE);
     window.set_position(WindowPosition::CenterAlways);
     window.set_decorated(true);
